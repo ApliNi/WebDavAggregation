@@ -13,6 +13,9 @@ concurrency:
   group: release-${{ github.ref }}
   cancel-in-progress: false
 
+env:
+  CARGO_TERM_COLOR: always
+
 jobs:
   validate:
     name: 校验版本
@@ -25,18 +28,15 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-
           if [[ "${GITHUB_REF_TYPE}" != "tag" ]]; then
             echo "发布必须在 tag 上触发, 请选择 v* 标签运行" >&2
             exit 1
           fi
-
           version="${GITHUB_REF_NAME}"
           if [[ ! "$version" =~ ^v[0-9]+\.[0-9]+\.[0-9]+([-.][0-9A-Za-z.-]+)?$ ]]; then
             echo "标签格式不正确: $version" >&2
             exit 1
           fi
-
           echo "version=$version" >> "$GITHUB_OUTPUT"
 
   build:
@@ -47,45 +47,50 @@ jobs:
       matrix:
         include:
           - name: linux-amd64
-            goos: linux
-            goarch: amd64
+            os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
             suffix: ""
           - name: linux-arm64
-            goos: linux
-            goarch: arm64
+            os: ubuntu-latest
+            target: aarch64-unknown-linux-gnu
             suffix: ""
           - name: windows-amd64
-            goos: windows
-            goarch: amd64
+            os: windows-latest
+            target: x86_64-pc-windows-msvc
             suffix: ".exe"
           - name: macos-arm64
-            goos: darwin
-            goarch: arm64
+            os: macos-latest
+            target: aarch64-apple-darwin
             suffix: ""
           - name: macos-amd64
-            goos: darwin
-            goarch: amd64
+            os: macos-latest
+            target: x86_64-apple-darwin
             suffix: ""
-    runs-on: ubuntu-latest
+    runs-on: ${{ matrix.os }}
     steps:
       - name: 检出代码
         uses: actions/checkout@v4
 
-      - name: 安装 Go 工具链
-        uses: actions/setup-go@v5
-        with:
-          go-version-file: go.mod
-          cache: true
+      - name: 安装 Rust 工具链
+        shell: bash
+        run: rustup toolchain install stable --profile minimal --target ${{ matrix.target }}
+
+      - name: 安装交叉编译依赖 (Linux ARM64)
+        if: matrix.name == 'linux-arm64'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y gcc-aarch64-linux-gnu
+          echo "CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER=aarch64-linux-gnu-gcc" >> "$GITHUB_ENV"
 
       - name: 构建
         shell: bash
-        env:
-          CGO_ENABLED: "0"
-          GOOS: ${{ matrix.goos }}
-          GOARCH: ${{ matrix.goarch }}
+        run: cargo build --release --locked --target ${{ matrix.target }}
+
+      - name: 准备产物
+        shell: bash
         run: |
-          set -euo pipefail
-          go build -trimpath -buildvcs=false -ldflags="-s -w" -o "dist/webdav-agg-${{ matrix.name }}${{ matrix.suffix }}" .
+          mkdir -p dist
+          cp "target/${{ matrix.target }}/release/webdav-agg${{ matrix.suffix }}" "dist/webdav-agg-${{ matrix.name }}${{ matrix.suffix }}"
 
       - name: 上传产物
         uses: actions/upload-artifact@v4
@@ -124,9 +129,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-
           previous_tag=$(git describe --tags --abbrev=0 --match 'v[0-9]*' "$VERSION^" 2>/dev/null || true)
-
           {
             echo "<details><summary>变更内容</summary>"
             echo
@@ -139,7 +142,6 @@ jobs:
             echo
             echo "</details>"
           } > release-notes.md
-
           if [[ ! -s release-notes.md ]]; then
             echo "生成发布内容失败" >&2
             exit 1
@@ -149,36 +151,19 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-
-          # 0.x 版本按预发布处理
           flags=()
           if [[ "$VERSION" == v0.* ]]; then
             flags+=(--prerelease)
           fi
-
           if gh release view "$VERSION" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
-            # 更新时保留已人工修订的发布说明
-            gh release edit "$VERSION" \
-              --repo "$GITHUB_REPOSITORY" \
-              --title "$VERSION" \
-              --draft=false \
-              "${flags[@]}"
+            gh release edit "$VERSION" --repo "$GITHUB_REPOSITORY" --title "$VERSION" --draft=false "${flags[@]}"
           else
-            gh release create "$VERSION" \
-              --repo "$GITHUB_REPOSITORY" \
-              --title "$VERSION" \
-              --notes-file release-notes.md \
-              --verify-tag \
-              "${flags[@]}"
+            gh release create "$VERSION" --repo "$GITHUB_REPOSITORY" --title "$VERSION" --notes-file release-notes.md --verify-tag "${flags[@]}"
           fi
-
-          # 清理不存在于本次产物的旧资产
           while read -r asset; do
             [[ -n "$asset" ]] || continue
             if [[ "$asset" == webdav-agg-* && ! -e "dist/$asset" ]]; then
               gh release delete-asset "$VERSION" "$asset" --repo "$GITHUB_REPOSITORY" --yes
             fi
           done < <(gh release view "$VERSION" --repo "$GITHUB_REPOSITORY" --json assets -q '.assets[].name')
-
-          gh release upload "$VERSION" dist/webdav-agg-* dist/checksums.txt \
-            --clobber --repo "$GITHUB_REPOSITORY"
+          gh release upload "$VERSION" dist/webdav-agg-* dist/checksums.txt --clobber --repo "$GITHUB_REPOSITORY"

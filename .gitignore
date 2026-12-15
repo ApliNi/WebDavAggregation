@@ -1,7 +1,6 @@
 .pi-temp/
 config.yml
-webdav-agg
-*.exe
-*.db
-*.db-wal
-*.db-shm
+data.yml
+data.yml.tmp
+target/
+spool/
