@@ -70,7 +70,7 @@ auth:
 proxy: ''
 
 # 聚合器同时处理的下游请求数上限 (默认 64; 0 表示不限)
-# 超限的请求立即返回 503 Service Unavailable
+# 超限的请求排队等待
 max_requests: 64
 
 # 上游连接失败或返回错误时是否直接向请求方报错 (默认 true)
@@ -115,7 +115,7 @@ upstream:
 
 `auth` 需同时填写 `user` 与 `pass`；整块省略表示不启用认证。认证为 HTTP Basic（scheme 大小写不敏感），启用后所有请求（含 `OPTIONS /` 与 `OPTIONS *`）均要求认证。`proxy` 留空表示不使用代理，支持 http/https/socks5。
 
-`max_requests`（默认 `64`）限制聚合器同时处理的下游请求数，超出时立即返回 `503 Service Unavailable`；设为 `0` 表示不限。每个上游的 `concurrency`（默认 `8`）限制该上游同时发起的请求数（含 PROPFIND、HEAD、GET、PUT 等所有上游请求），设为 `0` 表示不限。这两个值用于防止上游或聚合器被突发流量压垮。
+`max_requests`（默认 `64`）限制聚合器同时处理的下游请求数，超出时排队等待空闲位置；设为 `0` 表示不限。每个上游的 `concurrency`（默认 `8`）限制该上游同时发起的请求数（含 PROPFIND、HEAD、GET、PUT 等所有上游请求），设为 `0` 表示不限。这两个值用于防止上游或聚合器被突发流量压垮。
 
 `fail_on_upstream_error`（默认 `true`）决定上游连接失败或返回错误时的行为：`true` 时任一上游失败都会使本次请求失败并透传对应状态（网络错误为 502）；`false` 时跳过失败上游，继续返回其余正常上游的数据。即使设为 `false`，全部上游均失败时仍返回错误，不会伪造空结果。
 

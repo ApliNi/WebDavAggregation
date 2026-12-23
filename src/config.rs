@@ -42,7 +42,7 @@ pub struct RawConfig {
     pub proxy: Option<String>,
     #[serde(default = "default_scan_interval")]
     pub scan_interval: Option<String>,
-    /// 聚合器同时处理的下游请求数上限；0 表示不限，超限返回 503。
+    /// 聚合器同时处理的下游请求数上限；0 表示不限，超限时排队等待。
     #[serde(default = "default_max_requests")]
     pub max_requests: usize,
     /// 上游连接失败或返回错误时是否让整个请求失败；默认 true。
@@ -76,7 +76,7 @@ pub struct Config {
     pub proxy: Option<String>,
     pub upstream: Vec<UpstreamConfig>,
     pub scan_interval: Option<Duration>,
-    /// 聚合器同时处理的下游请求数上限；0 表示不限，超限返回 503。
+    /// 聚合器同时处理的下游请求数上限；0 表示不限，超限时排队等待。
     pub max_requests: usize,
     /// 上游连接失败或返回错误时是否让整个请求失败；默认 true。
     /// 设为 false 时忽略失败上游，继续使用其余正常上游的数据。

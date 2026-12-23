@@ -37,21 +37,8 @@ pub async fn handler(
     let path = request.uri().path().to_string();
     let client_ip = client_ip(request.headers(), peer);
 
-    // 聚合器并发闸门：达到上限时立即返回 503，不排队。
-    // permit 会附着到响应 body 上，直到响应体发送完毕才释放。
-    let permit = match &ctx.request_limit {
-        Some(limit) => match limit.clone().try_acquire_owned() {
-            Ok(permit) => Some(permit),
-            Err(_) => {
-                let resp = (StatusCode::SERVICE_UNAVAILABLE, "Service Unavailable").into_response();
-                log_http(&method, resp.status(), &path, start, &client_ip, 0, 0);
-                return resp;
-            }
-        },
-        None => None,
-    };
-
     // Basic Auth：配置有 auth 时必须校验，失败返回 401 + WWW-Authenticate。
+    // 在排队前校验，避免未认证请求占用并发队列。
     if let Some(auth) = &ctx.config.auth
         && !check_basic_auth(request.headers(), auth)
     {
@@ -63,6 +50,20 @@ pub async fn handler(
         log_http(&method, resp.status(), &path, start, &client_ip, 0, 0);
         return resp;
     }
+
+    // 聚合器并发闸门：达到上限时排队等待空闲许可，不丢弃请求。
+    // 客户端断开时 handler future 被取消，等待中的许可申请会一并取消。
+    // permit 会附着到响应 body 上，直到响应体发送完毕才释放。
+    let permit = match &ctx.request_limit {
+        Some(limit) => Some(
+            limit
+                .clone()
+                .acquire_owned()
+                .await
+                .expect("request semaphore closed"),
+        ),
+        None => None,
+    };
 
     let req_body_bytes = request
         .headers()
@@ -314,6 +315,66 @@ mod tests {
     fn client_ip_falls_back_to_peer() {
         let peer: SocketAddr = "127.0.0.1:50000".parse().unwrap();
         assert_eq!(client_ip(&HeaderMap::new(), peer), "127.0.0.1");
+    }
+
+    #[tokio::test]
+    async fn max_requests_queues_instead_of_rejecting() {
+        use crate::balance::Balancer;
+        use crate::config::Config;
+        use crate::stats::Stats;
+
+        let dir = tempfile::tempdir().unwrap();
+        let stats_path = dir.path().join("data.yml");
+        let stats = Arc::new(Stats::load(stats_path.to_str().unwrap()).unwrap());
+        let config = Config {
+            listen: "127.0.0.1:0".into(),
+            auth: None,
+            proxy: None,
+            upstream: Vec::new(),
+            scan_interval: None,
+            max_requests: 1,
+            fail_on_upstream_error: true,
+        };
+        let ctx = Arc::new(AppContext {
+            config: Arc::new(config),
+            clients: Vec::new(),
+            stats,
+            balancer: Arc::new(Balancer::new(&[])),
+            locks: Arc::new(std::sync::Mutex::new(Default::default())),
+            request_limit: Some(Arc::new(tokio::sync::Semaphore::new(1))),
+            write_locks: Arc::new(tokio::sync::Mutex::new(Default::default())),
+            spool_dir: dir.path().join("spool"),
+        });
+        // 测试上下文需要保证临时目录生命周期覆盖整个用例。
+        let _keep = dir;
+        let peer: SocketAddr = "127.0.0.1:40000".parse().unwrap();
+        let make_request = || {
+            Request::builder()
+                .method(Method::OPTIONS)
+                .uri("/dav/")
+                .body(Body::empty())
+                .unwrap()
+        };
+
+        let first = handler(State(ctx.clone()), ConnectInfo(peer), make_request()).await;
+        assert_eq!(first.status(), StatusCode::OK);
+
+        // 第一个响应体仍持有着许可，第二个请求应等待而不是立即 503。
+        let ctx2 = ctx.clone();
+        let second =
+            tokio::spawn(
+                async move { handler(State(ctx2), ConnectInfo(peer), make_request()).await },
+            );
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        assert!(!second.is_finished());
+
+        // 释放第一个响应（连同许可）后，排队的请求继续执行。
+        drop(first);
+        let resp = tokio::time::timeout(std::time::Duration::from_secs(1), second)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
     }
 
     #[test]
