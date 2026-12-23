@@ -562,12 +562,29 @@ pub async fn propfind(ctx: &Arc<AppContext>, request: Request<Body>) -> Response
     resp
 }
 
-/// 并发对全部上游 PROPFIND，收集 DavEntry；任一上游失败即中止并返回对应状态。
+fn upstream_error_status(err: &UpstreamError) -> StatusCode {
+    match err {
+        UpstreamError::Status(s) => *s,
+        UpstreamError::Network(_) => StatusCode::BAD_GATEWAY,
+    }
+}
+
+/// 记录上游失败状态：优先保留服务端错误，便于下游区分故障类型。
+fn note_failure(slot: &mut Option<StatusCode>, status: StatusCode) {
+    if slot.is_none() || status.is_server_error() {
+        *slot = Some(status);
+    }
+}
+
+/// 并发对全部上游 PROPFIND，收集 DavEntry。
+/// `fail_on_upstream_error` 为 true 时任一上游失败即返回对应状态；
+/// 为 false 时跳过失败上游，全部上游均失败仍返回错误。
 async fn discover_all(
     ctx: &Arc<AppContext>,
     path: &str,
     depth: &str,
 ) -> Result<Vec<DavEntry>, axum::http::StatusCode> {
+    let fail_fast = ctx.config.fail_on_upstream_error;
     let mut handles = Vec::with_capacity(ctx.clients.len());
     for client in &ctx.clients {
         let c = client.clone();
@@ -576,19 +593,25 @@ async fn discover_all(
         handles.push(tokio::spawn(async move { discover(&c, &p, &d).await }));
     }
     let mut all = Vec::new();
+    let mut successes = 0usize;
+    let mut failure: Option<StatusCode> = None;
     for h in handles {
         match h.await {
-            Ok(Ok(mut entries)) => all.append(&mut entries),
+            Ok(Ok(mut entries)) => {
+                successes += 1;
+                all.append(&mut entries);
+            }
             Ok(Err(e)) => {
                 logger::log(
                     logger::Level::Warn,
                     "DAV",
                     &format!("discover {path} failed: {e}"),
                 );
-                return Err(match e {
-                    UpstreamError::Status(s) => s,
-                    UpstreamError::Network(_) => StatusCode::BAD_GATEWAY,
-                });
+                let status = upstream_error_status(&e);
+                if fail_fast {
+                    return Err(status);
+                }
+                note_failure(&mut failure, status);
             }
             Err(e) => {
                 logger::log(
@@ -596,9 +619,17 @@ async fn discover_all(
                     "DAV",
                     &format!("discover task failed: {e}"),
                 );
-                return Err(StatusCode::INTERNAL_SERVER_ERROR);
+                if fail_fast {
+                    return Err(StatusCode::INTERNAL_SERVER_ERROR);
+                }
+                note_failure(&mut failure, StatusCode::INTERNAL_SERVER_ERROR);
             }
         }
+    }
+    if successes == 0
+        && let Some(status) = failure
+    {
+        return Err(status);
     }
     Ok(all)
 }
@@ -769,55 +800,64 @@ async fn discover_winner(
     ctx: &Arc<AppContext>,
     path: &str,
 ) -> Result<Option<(Arc<crate::upstream::UpstreamClient>, DavEntry)>, StatusCode> {
-    let failed = Arc::new(Mutex::new(None));
+    let fail_fast = ctx.config.fail_on_upstream_error;
     let mut handles = Vec::with_capacity(ctx.clients.len());
     for client in &ctx.clients {
         let c = client.clone();
         let p = path.to_string();
-        let failed = failed.clone();
         handles.push(tokio::spawn(async move {
             match discover(&c, &p, "0").await {
-                Ok(entries) => entries
+                Ok(entries) => Ok(entries
                     .into_iter()
-                    .find(|e| normalize_path(&e.path) == normalize_path(&p)),
+                    .find(|e| normalize_path(&e.path) == normalize_path(&p))),
                 Err(e) => {
                     logger::log(
                         logger::Level::Warn,
                         "DAV",
                         &format!("PROPFIND {p} on storage {} failed: {e}", c.id()),
                     );
-                    let status = match e {
-                        UpstreamError::Status(s) => s,
-                        UpstreamError::Network(_) => StatusCode::BAD_GATEWAY,
-                    };
-                    let mut guard = failed.lock().unwrap();
-                    if guard.is_none() || status.is_server_error() {
-                        *guard = Some(status);
-                    }
-                    None
+                    Err(upstream_error_status(&e))
                 }
             }
         }));
     }
     let mut best: Option<(Arc<crate::upstream::UpstreamClient>, DavEntry)> = None;
+    let mut successes = 0usize;
+    let mut failure: Option<StatusCode> = None;
     for h in handles {
-        if let Ok(Some(entry)) = h.await {
-            let client = entry
-                .storage_id
-                .as_ref()
-                .and_then(|id| ctx.clients.iter().find(|c| c.id() == id).cloned());
-            if let Some(client) = client {
-                match &best {
-                    Some((_, cur)) if !winner_prefers(&entry, cur) => {}
-                    _ => best = Some((client, entry)),
+        match h.await {
+            Ok(Ok(maybe_entry)) => {
+                successes += 1;
+                if let Some(entry) = maybe_entry {
+                    let client = entry
+                        .storage_id
+                        .as_ref()
+                        .and_then(|id| ctx.clients.iter().find(|c| c.id() == id).cloned());
+                    if let Some(client) = client {
+                        match &best {
+                            Some((_, cur)) if !winner_prefers(&entry, cur) => {}
+                            _ => best = Some((client, entry)),
+                        }
+                    }
                 }
+            }
+            Ok(Err(status)) => note_failure(&mut failure, status),
+            Err(e) => {
+                logger::log(
+                    logger::Level::Warn,
+                    "DAV",
+                    &format!("PROPFIND {path} task failed: {e}"),
+                );
+                note_failure(&mut failure, StatusCode::INTERNAL_SERVER_ERROR);
             }
         }
     }
-    match failed.lock().unwrap().take() {
-        Some(s) => Err(s),
-        None => Ok(best),
+    if let Some(status) = failure
+        && (fail_fast || successes == 0)
+    {
+        return Err(status);
     }
+    Ok(best)
 }
 
 // ---------------------------------------------------------------------------
@@ -1252,27 +1292,54 @@ pub async fn delete(ctx: &Arc<AppContext>, request: Request<Body>) -> Response {
     }
 
     // 预检：发现失败或目录统计失败时不执行任何删除。
+    // fail_on_upstream_error=false 时跳过失败上游，只处理其余正常上游。
+    let fail_fast = ctx.config.fail_on_upstream_error;
     let mut present: Vec<(Arc<UpstreamClient>, DavEntry, i64, i64)> = Vec::new();
+    let mut successes = 0usize;
+    let mut failure: Option<StatusCode> = None;
     for client in &ctx.clients {
-        let entries = match discover(client, &path, "0").await {
-            Ok(entries) => entries,
-            Err(e) => return error_response(e),
-        };
-        let Some(entry) = entries
-            .into_iter()
-            .find(|e| normalize_path(&e.path) == path)
-        else {
-            continue;
-        };
-        let (bytes, files) = if entry.is_dir {
-            match collect_subtree(client, &path).await {
-                Ok(v) => v,
-                Err(e) => return error_response(e),
+        let preflight: Result<Option<(DavEntry, i64, i64)>, UpstreamError> = async {
+            let entries = discover(client, &path, "0").await?;
+            let Some(entry) = entries
+                .into_iter()
+                .find(|e| normalize_path(&e.path) == path)
+            else {
+                return Ok(None);
+            };
+            let (bytes, files) = if entry.is_dir {
+                collect_subtree(client, &path).await?
+            } else {
+                (entry.size.max(0), 1)
+            };
+            Ok(Some((entry, bytes, files)))
+        }
+        .await;
+        match preflight {
+            Ok(Some((entry, bytes, files))) => {
+                successes += 1;
+                present.push((client.clone(), entry, bytes, files));
             }
-        } else {
-            (entry.size.max(0), 1)
-        };
-        present.push((client.clone(), entry, bytes, files));
+            Ok(None) => successes += 1,
+            Err(e) => {
+                logger::log(
+                    logger::Level::Warn,
+                    "DAV",
+                    &format!(
+                        "DELETE preflight {path} on storage {} failed: {e}",
+                        client.id()
+                    ),
+                );
+                if fail_fast {
+                    return error_response(e);
+                }
+                note_failure(&mut failure, upstream_error_status(&e));
+            }
+        }
+    }
+    if successes == 0
+        && let Some(status) = failure
+    {
+        return status_response(status);
     }
     if present.is_empty() {
         return status_response(StatusCode::NOT_FOUND);
@@ -2550,6 +2617,14 @@ mod tests {
 
     /// 仅含统计与配额的测试上下文（无上游、无锁、无落盘）。
     async fn test_ctx(nodes: &[(&str, i64, i64)]) -> Arc<AppContext> {
+        test_ctx_with_clients(nodes, Vec::new(), true).await
+    }
+
+    async fn test_ctx_with_clients(
+        nodes: &[(&str, i64, i64)],
+        clients: Vec<Arc<UpstreamClient>>,
+        fail_on_upstream_error: bool,
+    ) -> Arc<AppContext> {
         let dir = tempfile::tempdir().unwrap();
         let stats_path = dir.path().join("data.yml");
         let stats = Arc::new(Stats::load(stats_path.to_str().unwrap()).unwrap());
@@ -2566,10 +2641,11 @@ mod tests {
             upstream: Vec::new(),
             scan_interval: None,
             max_requests: 64,
+            fail_on_upstream_error,
         };
         Arc::new(AppContext {
             config: Arc::new(config),
-            clients: Vec::new(),
+            clients,
             stats,
             balancer: Arc::new(Balancer::new(&balance)),
             locks: Arc::new(Mutex::new(HashMap::new())),
@@ -2577,6 +2653,18 @@ mod tests {
             write_locks: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
             spool_dir: dir.path().join("spool"),
         })
+    }
+
+    fn test_client(raw_id: &str, addr: std::net::SocketAddr) -> Arc<UpstreamClient> {
+        let cfg = crate::config::UpstreamConfig {
+            id: node_id(raw_id),
+            url: format!("http://{addr}/"),
+            user: String::new(),
+            pass: String::new(),
+            capacity: Capacity::Ratio { weight: 1.0 },
+            concurrency: 0,
+        };
+        Arc::new(UpstreamClient::new(&cfg, None).unwrap())
     }
 
     #[test]
@@ -2668,5 +2756,113 @@ mod tests {
         let resp = get_head(&ctx, req, true).await;
         assert_eq!(resp.status(), StatusCode::OK);
         assert_eq!(resp.headers().get(header::CONTENT_LENGTH).unwrap(), "5");
+    }
+
+    /// 上游错误策略：默认任一上游失败即报错；
+    /// fail_on_upstream_error=false 时跳过失败上游并返回其余正常上游的数据。
+    #[tokio::test]
+    async fn upstream_error_policy_controls_partial_reads() {
+        use axum::Router;
+        use axum::response::IntoResponse;
+        use axum::routing::any;
+        use tokio::net::TcpListener;
+
+        async fn healthy(req: axum::extract::Request) -> impl IntoResponse {
+            match (req.method().as_str(), req.uri().path()) {
+                ("PROPFIND", "/f.txt") => {
+                    let body = r#"<?xml version="1.0"?>
+<D:multistatus xmlns:D="DAV:"><D:response><D:href>/f.txt</D:href>
+<D:propstat><D:prop><D:resourcetype/><D:getcontentlength>5</D:getcontentlength></D:prop>
+<D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response></D:multistatus>"#;
+                    (StatusCode::MULTI_STATUS, body).into_response()
+                }
+                ("GET", "/f.txt") => (StatusCode::OK, "hello").into_response(),
+                _ => (StatusCode::NOT_FOUND, "").into_response(),
+            }
+        }
+        async fn failing(_: axum::extract::Request) -> impl IntoResponse {
+            (StatusCode::INTERNAL_SERVER_ERROR, "boom")
+        }
+
+        let mut addrs = Vec::new();
+        for handler in [any(healthy), any(failing)] {
+            let app = Router::new().route("/{*path}", handler);
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            addrs.push(listener.local_addr().unwrap());
+            tokio::spawn(async move {
+                let _ = axum::serve(listener, app).await;
+            });
+        }
+        let clients = vec![test_client("bad", addrs[1]), test_client("ok", addrs[0])];
+        let nodes = [("bad", 0, 0), ("ok", 0, 0)];
+
+        // 默认 fail-closed：任一上游 500 则整个请求失败。
+        let ctx = test_ctx_with_clients(&nodes, clients.clone(), true).await;
+        let resp = propfind(
+            &ctx,
+            Request::builder()
+                .uri("/dav/f.txt")
+                .method(dav_method("PROPFIND"))
+                .header("depth", "0")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        let resp = get_head(
+            &ctx,
+            Request::builder()
+                .uri("/dav/f.txt")
+                .body(Body::empty())
+                .unwrap(),
+            false,
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::INTERNAL_SERVER_ERROR);
+
+        // 忽略失败上游：PROPFIND 与 GET 返回正常上游的数据。
+        let ctx = test_ctx_with_clients(&nodes, clients.clone(), false).await;
+        let resp = propfind(
+            &ctx,
+            Request::builder()
+                .uri("/dav/f.txt")
+                .method(dav_method("PROPFIND"))
+                .header("depth", "0")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::MULTI_STATUS);
+        let body = axum::body::to_bytes(resp.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
+        assert!(String::from_utf8_lossy(&body).contains("/dav/f.txt"));
+        let resp = get_head(
+            &ctx,
+            Request::builder()
+                .uri("/dav/f.txt")
+                .body(Body::empty())
+                .unwrap(),
+            false,
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(resp.into_body(), 1024).await.unwrap();
+        assert_eq!(&body[..], b"hello");
+
+        // 全部上游失败时即使放宽策略也不能伪造数据，必须报错。
+        let only_bad = vec![test_client("bad", addrs[1])];
+        let ctx = test_ctx_with_clients(&[("bad", 0, 0)], only_bad, false).await;
+        let resp = propfind(
+            &ctx,
+            Request::builder()
+                .uri("/dav/f.txt")
+                .method(dav_method("PROPFIND"))
+                .header("depth", "0")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::INTERNAL_SERVER_ERROR);
     }
 }

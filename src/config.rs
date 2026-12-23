@@ -45,6 +45,10 @@ pub struct RawConfig {
     /// 聚合器同时处理的下游请求数上限；0 表示不限，超限返回 503。
     #[serde(default = "default_max_requests")]
     pub max_requests: usize,
+    /// 上游连接失败或返回错误时是否让整个请求失败；默认 true。
+    /// 设为 false 时忽略失败上游，继续使用其余正常上游的数据。
+    #[serde(default = "default_fail_on_upstream_error")]
+    pub fail_on_upstream_error: bool,
     pub upstream: Vec<RawUpstream>,
 }
 
@@ -74,6 +78,9 @@ pub struct Config {
     pub scan_interval: Option<Duration>,
     /// 聚合器同时处理的下游请求数上限；0 表示不限，超限返回 503。
     pub max_requests: usize,
+    /// 上游连接失败或返回错误时是否让整个请求失败；默认 true。
+    /// 设为 false 时忽略失败上游，继续使用其余正常上游的数据。
+    pub fail_on_upstream_error: bool,
 }
 
 /// 默认 13 天：质数周期与按小时检查、按周/按月等运维节奏不易对齐，
@@ -90,6 +97,11 @@ fn default_concurrency() -> usize {
 /// 默认聚合器并发上限 64；0 表示不限。
 fn default_max_requests() -> usize {
     64
+}
+
+/// 默认上游错误直接让请求失败（fail-closed）。
+fn default_fail_on_upstream_error() -> bool {
+    true
 }
 
 impl<'de> Deserialize<'de> for Capacity {
@@ -269,6 +281,7 @@ pub fn load(path: &str) -> anyhow::Result<Config> {
         upstream,
         scan_interval,
         max_requests: raw.max_requests,
+        fail_on_upstream_error: raw.fail_on_upstream_error,
     })
 }
 
@@ -473,6 +486,31 @@ upstream:
         let cfg = load(tmp.path().to_str().unwrap()).unwrap();
         assert_eq!(cfg.max_requests, 0);
         assert_eq!(cfg.upstream[0].concurrency, 8);
+    }
+
+    #[test]
+    fn upstream_error_policy_defaults_to_fail_and_allows_partial() {
+        let base = r#"
+listen: 127.0.0.1:5245
+upstream:
+- id: 1
+  url: http://127.0.0.1:5243
+  capacity: 1T
+"#;
+        let tmp = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(tmp.path(), base).unwrap();
+        let cfg = load(tmp.path().to_str().unwrap()).unwrap();
+        assert!(cfg.fail_on_upstream_error);
+
+        let partial = format!("fail_on_upstream_error: false\n{base}");
+        std::fs::write(tmp.path(), partial).unwrap();
+        let cfg = load(tmp.path().to_str().unwrap()).unwrap();
+        assert!(!cfg.fail_on_upstream_error);
+
+        let fail = format!("fail_on_upstream_error: true\n{base}");
+        std::fs::write(tmp.path(), fail).unwrap();
+        let cfg = load(tmp.path().to_str().unwrap()).unwrap();
+        assert!(cfg.fail_on_upstream_error);
     }
 
     #[test]
